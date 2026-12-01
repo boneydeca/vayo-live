@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Vayo Live</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" crossorigin="anonymous" />
+    <style>
+      :root {
+        --navy: #0c1a30;
+        --muted: #5b6577;
+        --lime: #b5f23d;
+        --card: #f2f4f7;
+        --border: #e1e5eb;
+        --warn: #b45309;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; background: #fff; color: var(--navy); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+      body { display: flex; flex-direction: column; min-height: 100dvh; }
+      header { padding: max(12px, env(safe-area-inset-top)) 16px 10px; display: flex; align-items: center; gap: 10px; }
+      .brand { font-weight: 900; font-style: italic; font-size: 22px; letter-spacing: -0.5px; }
+      .badge { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px; font-weight: 800; font-size: 13px; background: var(--lime); color: var(--navy); }
+      .badge .dot { width: 8px; height: 8px; border-radius: 50%; background: #e5484d; animation: pulse 1.4s infinite; }
+      .badge.paused { background: var(--card); }
+      .badge.paused .dot { background: var(--muted); animation: none; }
+      .badge.finished { background: var(--navy); color: #fff; }
+      .badge.finished .dot { display: none; }
+      @keyframes pulse { 50% { opacity: 0.3; } }
+      .who { padding: 0 16px 8px; }
+      .who h1 { margin: 0; font-size: 20px; font-weight: 900; }
+      .who p { margin: 2px 0 0; color: var(--muted); font-size: 14.5px; }
+      #mapWrap { position: relative; flex: 1; min-height: 52dvh; margin: 0 12px; border-radius: 18px; overflow: hidden; border: 1px solid var(--border); }
+      #map { position: absolute; inset: 0; }
+      #recenter { position: absolute; right: 10px; bottom: 10px; z-index: 500; border: 0; border-radius: 999px; padding: 10px 14px; font-weight: 800; font-size: 14px; background: var(--navy); color: #fff; box-shadow: 0 2px 8px rgba(0,0,0,.2); display: none; }
+      .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 12px 12px 4px; }
+      .stat { background: var(--card); border-radius: 14px; padding: 10px 8px; text-align: center; }
+      .stat b { display: block; font-size: 24px; font-weight: 900; font-variant-numeric: tabular-nums; }
+      .stat span { color: var(--muted); font-size: 12.5px; font-weight: 700; }
+      #updated { padding: 4px 16px max(16px, env(safe-area-inset-bottom)); color: var(--muted); font-size: 13.5px; }
+      #updated.stale { color: var(--warn); font-weight: 700; }
+      .panel { margin: 24px 16px; padding: 22px 18px; border-radius: 20px; background: var(--card); text-align: center; }
+      .panel h2 { margin: 6px 0; font-size: 21px; font-weight: 900; }
+      .panel p { margin: 6px 0; color: var(--muted); font-size: 15px; line-height: 1.4; }
+      .panel .runner { color: var(--navy); font-weight: 800; }
+      .spinner { width: 34px; height: 34px; margin: 0 auto 8px; border-radius: 50%; border: 4px solid var(--border); border-top-color: var(--lime); animation: spin 1s linear infinite; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      .runnerDot { width: 22px; height: 22px; border-radius: 50%; background: var(--navy); border: 4px solid var(--lime); box-shadow: 0 0 0 5px rgba(181, 242, 61, 0.35); }
+      .hidden { display: none !important; }
+      footer { text-align: center; color: var(--muted); font-size: 12px; padding: 0 16px 14px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span class="brand">Vayo</span>
+      <span id="badge" class="badge hidden"><span class="dot"></span><span id="badgeText">Live</span></span>
+    </header>
+
+    <section id="loading" class="panel"><div class="spinner"></div><p>Loading the live run…</p></section>
+
+    <section id="waiting" class="panel hidden">
+      <div class="spinner"></div>
+      <p id="waitTitle" class="runner"></p>
+      <h2 id="waitHeading"></h2>
+      <p id="waitNote"></p>
+      <p>This page switches to the live map by itself when the run starts. No need to refresh.</p>
+    </section>
+
+    <section id="unavailable" class="panel hidden">
+      <h2 id="unHeading"></h2>
+      <p id="unNote"></p>
+    </section>
+
+    <section id="live" class="hidden" style="display: contents">
+      <div class="who"><h1 id="runner"></h1><p id="title"></p></div>
+      <div id="mapWrap"><div id="map" role="img" aria-label="Map of the route so far"></div><button id="recenter" type="button">Recenter</button></div>
+      <div class="stats" aria-live="polite">
+        <div class="stat"><b id="distance">0.00</b><span>Miles</span></div>
+        <div class="stat"><b id="time">0:00</b><span>Time</span></div>
+        <div class="stat"><b id="pace">--:--</b><span>Avg Pace /mi</span></div>
+      </div>
+      <div id="updated"></div>
+    </section>
+    <footer>Shared from Vayo. Only people with this link can see it, while the runner shares it.</footer>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js" crossorigin="anonymous"></script>
+    <script src="./config.js"></script>
+    <script type="module">
+      import { mergePoints, nextSeq, segmentsOf, tokenFromHash, viewModel } from './live-core.mjs';
+
+      const POLL_MS = 10_000;
+      const cfg = window.VAYO_LIVE_CONFIG || {};
+      const token = tokenFromHash(location.hash);
+      const $ = (id) => document.getElementById(id);
+      const show = (id) => ['loading', 'waiting', 'unavailable', 'live'].forEach((x) => $(x).classList.toggle('hidden', x !== id));
+
+      let points = [];
+      let last = null;
+      let fetchedAt = 0;
+      let map = null, under = [], over = [], dot = null, follow = true, programmatic = false;
+
+      function ensureMap() {
+        if (map) return;
+        map = L.map('map', { zoomControl: true, attributionControl: true });
+        L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+        const stopFollow = () => { if (!programmatic) { follow = false; $('recenter').style.display = 'block'; } };
+        map.on('dragstart', stopFollow);
+        map.on('zoomstart', stopFollow);
+        $('recenter').onclick = () => { follow = true; $('recenter').style.display = 'none'; draw(true); };
+        // The map box changes size as the page fills in (and on rotation): re-measure, keep following.
+        new ResizeObserver(() => { map.invalidateSize(); if (follow && points.length) draw(true); }).observe($('mapWrap'));
+      }
+
+      function moveMap(fn) { programmatic = true; fn(); setTimeout(() => (programmatic = false), 400); }
+
+      function draw(recenter) {
+        ensureMap();
+        const segs = segmentsOf(points);
+        under.forEach((l) => l.remove()); over.forEach((l) => l.remove());
+        under = segs.map((s) => L.polyline(s, { color: '#0c1a30', weight: 9, opacity: 0.85 }).addTo(map));
+        over = segs.map((s) => L.polyline(s, { color: '#b5f23d', weight: 5, opacity: 1 }).addTo(map));
+        const p = points[points.length - 1];
+        if (!p) { if (!map._loaded) map.setView([39.5, -98.35], 3); return; }
+        const at = [p[2], p[3]];
+        if (!dot) dot = L.marker(at, { icon: L.divIcon({ className: '', html: '<div class="runnerDot"></div>', iconSize: [22, 22], iconAnchor: [11, 11] }), keyboard: false, title: 'Latest position' }).addTo(map);
+        else dot.setLatLng(at);
+        if (!map._loaded) moveMap(() => map.setView(at, 16));
+        else if (follow || recenter) moveMap(() => map.panTo(at));
+      }
+
+      function clearRoute() {
+        points = [];
+        under.forEach((l) => l.remove()); over.forEach((l) => l.remove()); under = []; over = [];
+        if (dot) { dot.remove(); dot = null; }
+      }
+
+      function render() {
+        const v = viewModel(last, fetchedAt, Date.now(), { locale: navigator.language });
+        const badge = $('badge');
+        if (v.screen === 'unavailable') {
+          clearRoute();
+          badge.classList.add('hidden');
+          $('unHeading').textContent = v.heading; $('unNote').textContent = v.note;
+          document.title = 'Vayo Live';
+          return show('unavailable');
+        }
+        if (v.screen === 'waiting') {
+          badge.classList.add('hidden');
+          $('waitTitle').textContent = v.title || '';
+          $('waitHeading').textContent = v.heading;
+          $('waitNote').textContent = v.note || '';
+          document.title = `${v.title || v.runner} · Vayo Live`;
+          return show('waiting');
+        }
+        show('live');
+        badge.classList.remove('hidden');
+        badge.className = `badge ${v.state === 'live' ? '' : v.state}`;
+        $('badgeText').textContent = v.badge;
+        $('runner').textContent = v.runner;
+        $('title').textContent = v.title || '';
+        $('distance').textContent = v.distance;
+        $('time').textContent = v.time;
+        $('pace').textContent = v.pace;
+        const up = $('updated');
+        up.textContent = v.state === 'finished' ? 'Final route and stats.' : v.state === 'paused' ? `Workout paused. ${v.updated}` : v.updated;
+        up.classList.toggle('stale', !!v.stale);
+        document.title = `${v.badge}: ${v.title || v.runner} · Vayo`;
+      }
+
+      async function poll() {
+        if (!token || !cfg.supabaseUrl || !cfg.publishableKey) {
+          last = { state: 'unavailable' };
+          return render();
+        }
+        try {
+          let more = true;
+          while (more) {
+            const res = await fetch(`${cfg.supabaseUrl}/rest/v1/rpc/live_view`, {
+              method: 'POST',
+              headers: { apikey: cfg.publishableKey, Authorization: `Bearer ${cfg.publishableKey}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ p_token: token, p_after: nextSeq(points) }),
+              cache: 'no-store',
+            });
+            if (!res.ok) throw new Error(String(res.status));
+            const r = await res.json();
+            fetchedAt = Date.now();
+            last = r;
+            if (r.state === 'live' || r.state === 'paused' || r.state === 'finished') {
+              const before = points.length;
+              points = mergePoints(points, r.points);
+              show('live');
+              if (points.length !== before || !map) draw(false);
+              more = !!r.more;
+            } else more = false;
+          }
+        } catch {
+          // Offline or the server didn't answer: keep the last known route and stats; the
+          // "Last updated" line grows until updates arrive again.
+        }
+        render();
+        if (last && last.state === 'finished') setTimeout(poll, 60_000);
+        else if (!last || last.state !== 'unavailable') setTimeout(poll, POLL_MS);
+      }
+
+      setInterval(() => last && last.state === 'live' && render(), 1000);
+      window.addEventListener('hashchange', () => location.reload());
+      poll();
+    </script>
+  </body>
+</html>
