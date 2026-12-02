@@ -4,7 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="robots" content="noindex, nofollow" />
-    <meta name="referrer" content="no-referrer" />
+    <!-- Send only this site's origin (never the path or the #key) as Referer. OpenStreetMap's tile
+         policy requires a valid Referer from browser apps; with none, its servers can answer
+         "403 Access blocked". The link key is after #, which browsers never send anywhere. -->
+    <meta name="referrer" content="strict-origin" />
     <title>Vayo Live</title>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" crossorigin="anonymous" />
     <style>
@@ -31,9 +34,12 @@
       .who { padding: 0 16px 8px; }
       .who h1 { margin: 0; font-size: 20px; font-weight: 900; }
       .who p { margin: 2px 0 0; color: var(--muted); font-size: 14.5px; }
-      #mapWrap { position: relative; flex: 1; min-height: 52dvh; margin: 0 12px; border-radius: 18px; overflow: hidden; border: 1px solid var(--border); }
+      #mapWrap { position: relative; flex: 1; min-height: 52dvh; margin: 0 12px; border-radius: 18px; overflow: hidden; border: 1px solid var(--border); background: #eef1f4; }
       #map { position: absolute; inset: 0; }
-      #recenter { position: absolute; right: 10px; bottom: 10px; z-index: 500; border: 0; border-radius: 999px; padding: 10px 14px; font-weight: 800; font-size: 14px; background: var(--navy); color: #fff; box-shadow: 0 2px 8px rgba(0,0,0,.2); display: none; }
+      #recenter { position: absolute; right: 10px; bottom: 26px; z-index: 500; border: 0; border-radius: 999px; padding: 10px 14px; font-weight: 800; font-size: 14px; background: var(--navy); color: #fff; box-shadow: 0 2px 8px rgba(0,0,0,.2); display: none; }
+      .mapNote { position: absolute; left: 50%; transform: translateX(-50%); z-index: 600; padding: 8px 14px; border-radius: 999px; background: rgba(255, 255, 255, 0.94); color: var(--navy); font-weight: 800; font-size: 13.5px; box-shadow: 0 2px 8px rgba(0,0,0,.12); white-space: nowrap; }
+      #gpsWait { top: 45%; }
+      #tilesOff { top: 10px; }
       .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 12px 12px 4px; }
       .stat { background: var(--card); border-radius: 14px; padding: 10px 8px; text-align: center; }
       .stat b { display: block; font-size: 24px; font-weight: 900; font-variant-numeric: tabular-nums; }
@@ -74,7 +80,12 @@
 
     <section id="live" class="hidden" style="display: contents">
       <div class="who"><h1 id="runner"></h1><p id="title"></p></div>
-      <div id="mapWrap"><div id="map" role="img" aria-label="Map of the route so far"></div><button id="recenter" type="button">Recenter</button></div>
+      <div id="mapWrap">
+        <div id="map" role="img" aria-label="Map of the route so far"></div>
+        <div id="gpsWait" class="mapNote hidden" role="status">Waiting for GPS</div>
+        <div id="tilesOff" class="mapNote hidden" role="status">Map background unavailable</div>
+        <button id="recenter" type="button">Recenter</button>
+      </div>
       <div class="stats" aria-live="polite">
         <div class="stat"><b id="distance">0.00</b><span>Miles</span></div>
         <div class="stat"><b id="time">0:00</b><span>Time</span></div>
@@ -87,53 +98,142 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js" crossorigin="anonymous"></script>
     <script src="./config.js"></script>
     <script type="module">
-      import { mergePoints, nextSeq, segmentsOf, tokenFromHash, viewModel } from './live-core.mjs';
+      import { CATCH_UP_JUMP, initialFrame, lerpPoint, mergePoints, nextSeq, stepMs, tokenFromHash, viewModel } from './live-core.mjs';
 
-      const POLL_MS = 10_000;
+      /** How often the page asks for new points (the runner's phone sends about every 3 seconds). */
+      const POLL_MS = 3000;
+      const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
       const cfg = window.VAYO_LIVE_CONFIG || {};
       const token = tokenFromHash(location.hash);
       const $ = (id) => document.getElementById(id);
       const show = (id) => ['loading', 'waiting', 'unavailable', 'live'].forEach((x) => $(x).classList.toggle('hidden', x !== id));
 
+      // Route data: every point received (by number), and how far the map has drawn them.
       let points = [];
+      let drawn = 0; // points[0 .. drawn-1] are fully on the map
+      let step = null; // { from, to, start, dur } the dot is moving between two received points
       let last = null;
       let fetchedAt = 0;
-      let map = null, under = [], over = [], dot = null, follow = true, programmatic = false;
+      // Map state.
+      let map = null, tiles = null, framed = false, follow = true;
+      let under = [], over = [], headUnder = null, headOver = null, dot = null;
+
+      // ---------- Map ----------
 
       function ensureMap() {
         if (map) return;
         map = L.map('map', { zoomControl: true, attributionControl: true });
-        L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
-        const stopFollow = () => { if (!programmatic) { follow = false; $('recenter').style.display = 'block'; } };
-        map.on('dragstart', stopFollow);
-        map.on('zoomstart', stopFollow);
-        $('recenter').onclick = () => { follow = true; $('recenter').style.display = 'none'; draw(true); };
-        // The map box changes size as the page fills in (and on rotation): re-measure, keep following.
-        new ResizeObserver(() => { map.invalidateSize(); if (follow && points.length) draw(true); }).observe($('mapWrap'));
+        tiles = L.tileLayer(TILE_URL, { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors', referrerPolicy: 'strict-origin' }).addTo(map);
+        let failed = 0, loaded = 0;
+        tiles.on('tileload', () => { loaded++; });
+        tiles.on('tileerror', () => { if (++failed >= 4 && loaded === 0) tilesUnavailable(); });
+        probeTiles();
+        // Only a drag by the viewer stops following; zooming keeps following at their zoom.
+        map.on('dragstart', () => { follow = false; $('recenter').style.display = 'block'; });
+        $('recenter').onclick = () => { follow = true; $('recenter').style.display = 'none'; const h = headLatLng(); if (h) map.panTo(h); };
+        // The map box changes size as the page fills in and on rotation: re-measure.
+        new ResizeObserver(() => {
+          map.invalidateSize();
+          if (!framed) frame();
+          else if (follow) { const h = headLatLng(); if (h && !map.getBounds().contains(h)) map.panTo(h, { animate: false }); }
+        }).observe($('mapWrap'));
       }
 
-      function moveMap(fn) { programmatic = true; fn(); setTimeout(() => (programmatic = false), 400); }
+      /**
+       * A blocked tile server can answer with an "Access blocked" picture that still loads as an
+       * image, so check one tile's real status. If it isn't OK, drop the background and say so; the
+       * route, dot and stats keep working.
+       */
+      async function probeTiles() {
+        try {
+          const r = await fetch(TILE_URL.replace('{z}/{x}/{y}', '3/2/3'), { referrerPolicy: 'strict-origin', cache: 'no-store', mode: 'cors' });
+          if (!r.ok) tilesUnavailable();
+        } catch {
+          // Network or CORS trouble with the check itself: rely on the tile error count instead.
+        }
+      }
+      function tilesUnavailable() {
+        if (tiles) { tiles.remove(); tiles = null; }
+        $('tilesOff').classList.remove('hidden');
+      }
 
-      function draw(recenter) {
-        ensureMap();
-        const segs = segmentsOf(points);
-        under.forEach((l) => l.remove()); over.forEach((l) => l.remove());
-        under = segs.map((s) => L.polyline(s, { color: '#0c1a30', weight: 9, opacity: 0.85 }).addTo(map));
-        over = segs.map((s) => L.polyline(s, { color: '#b5f23d', weight: 5, opacity: 1 }).addTo(map));
-        const p = points[points.length - 1];
-        if (!p) { if (!map._loaded) map.setView([39.5, -98.35], 3); return; }
-        const at = [p[2], p[3]];
-        if (!dot) dot = L.marker(at, { icon: L.divIcon({ className: '', html: '<div class="runnerDot"></div>', iconSize: [22, 22], iconAnchor: [11, 11] }), keyboard: false, title: 'Latest position' }).addTo(map);
-        else dot.setLatLng(at);
-        if (!map._loaded) moveMap(() => map.setView(at, 16));
-        else if (follow || recenter) moveMap(() => map.panTo(at));
+      /** First view: wait for GPS, center on a single point, or fit the route so far (zoom capped). */
+      function frame() {
+        if (!map || $('live').classList.contains('hidden')) return;
+        const size = map.getSize();
+        if (!size.x || !size.y) return; // not visible yet; the ResizeObserver tries again
+        const f = initialFrame(points);
+        $('gpsWait').classList.toggle('hidden', f.kind !== 'none');
+        if (f.kind === 'none') { if (!map._loaded) map.setView([39.5, -98.35], 3); return; }
+        if (f.kind === 'point') map.setView(f.center, f.zoom, { animate: false });
+        // Padding of 15% (at least 48 px) keeps the runner farther from the edge than the 10% that
+        // makes following pan, so a framed route stays framed.
+        else map.fitBounds(f.bounds, { padding: [Math.max(48, size.x * 0.15), Math.max(48, size.y * 0.15)], maxZoom: f.maxZoom, animate: false });
+        framed = true;
+      }
+
+      const ll = (p) => [p[2], p[3]];
+      function headLatLng() {
+        if (step) return lerpPoint(step.from, step.to, (performance.now() - step.start) / step.dur);
+        return drawn ? ll(points[drawn - 1]) : null;
+      }
+
+      /** Adds a fully reached point to its line (a new line starts after each pause or GPS gap). */
+      function commit(p) {
+        const prev = drawn ? points[drawn - 1] : null;
+        if (!prev || prev[1] !== p[1]) {
+          under.push(L.polyline([ll(p)], { color: '#0c1a30', weight: 9, opacity: 0.85, interactive: false }).addTo(map));
+          over.push(L.polyline([ll(p)], { color: '#b5f23d', weight: 5, opacity: 1, interactive: false }).addTo(map));
+        } else {
+          under[under.length - 1].addLatLng(ll(p));
+          over[over.length - 1].addLatLng(ll(p));
+        }
+        drawn++;
       }
 
       function clearRoute() {
-        points = [];
-        under.forEach((l) => l.remove()); over.forEach((l) => l.remove()); under = []; over = [];
-        if (dot) { dot.remove(); dot = null; }
+        points = []; drawn = 0; step = null;
+        [...under, ...over, headUnder, headOver, dot].forEach((l) => l && l.remove());
+        under = []; over = []; headUnder = headOver = dot = null;
       }
+
+      /**
+       * Every frame: move the dot (and the end of the line with it) from the last drawn point
+       * toward the next received one. Points are drawn in order; a long backlog (opening the link
+       * mid-run, or after a gap) is drawn at once, and the rest catch up within one update.
+       */
+      function animate(now) {
+        requestAnimationFrame(animate);
+        if (!map || !framed) return;
+        if (!step) {
+          const queued = points.length - drawn;
+          if (queued > CATCH_UP_JUMP || drawn === 0) {
+            while (points.length - drawn > 1) commit(points[drawn]);
+            if (drawn === 0 && points.length) commit(points[0]);
+          } else if (queued > 0) {
+            const from = points[drawn - 1], to = points[drawn];
+            if (from[1] !== to[1]) commit(to); // new segment: jump, never draw across a pause or gap
+            else step = { from, to, start: now, dur: stepMs(queued, POLL_MS) };
+          }
+        }
+        if (step && now - step.start >= step.dur) { commit(step.to); step = null; }
+        const head = headLatLng();
+        if (!head) return;
+        const tail = drawn ? ll(points[drawn - 1]) : head;
+        const seg = step ? [tail, head] : [];
+        if (!headUnder) {
+          headUnder = L.polyline(seg, { color: '#0c1a30', weight: 9, opacity: 0.85, interactive: false }).addTo(map);
+          headOver = L.polyline(seg, { color: '#b5f23d', weight: 5, opacity: 1, interactive: false }).addTo(map);
+        } else { headUnder.setLatLngs(seg); headOver.setLatLngs(seg); }
+        if (!dot) dot = L.marker(head, { icon: L.divIcon({ className: '', html: '<div class="runnerDot"></div>', iconSize: [22, 22], iconAnchor: [11, 11] }), keyboard: false, interactive: false, zIndexOffset: 1000 }).addTo(map);
+        else dot.setLatLng(head);
+        // Following: keep the runner in view at the viewer's zoom, panning when the dot nears the edge
+        // (so a framed route stays framed while the runner is inside it).
+        if (follow && !map.getBounds().pad(-0.1).contains(head)) map.panTo(head, { animate: true, duration: 0.6 });
+      }
+      requestAnimationFrame(animate);
+
+      // ---------- Text ----------
 
       function render() {
         const v = viewModel(last, fetchedAt, Date.now(), { locale: navigator.language });
@@ -154,6 +254,8 @@
           return show('waiting');
         }
         show('live');
+        ensureMap();
+        if (!framed) requestAnimationFrame(frame); // after the map box is laid out
         badge.classList.remove('hidden');
         badge.className = `badge ${v.state === 'live' ? '' : v.state}`;
         $('badgeText').textContent = v.badge;
@@ -167,6 +269,8 @@
         up.classList.toggle('stale', !!v.stale);
         document.title = `${v.badge}: ${v.title || v.runner} · Vayo`;
       }
+
+      // ---------- Updates (only the points the page doesn't have yet) ----------
 
       async function poll() {
         if (!token || !cfg.supabaseUrl || !cfg.publishableKey) {
@@ -187,19 +291,16 @@
             fetchedAt = Date.now();
             last = r;
             if (r.state === 'live' || r.state === 'paused' || r.state === 'finished') {
-              const before = points.length;
               points = mergePoints(points, r.points);
-              show('live');
-              if (points.length !== before || !map) draw(false);
               more = !!r.more;
             } else more = false;
           }
         } catch {
-          // Offline or the server didn't answer: keep the last known route and stats; the
-          // "Last updated" line grows until updates arrive again.
+          // Offline or no answer: keep the last known route and stats; "Last updated" keeps growing.
         }
         render();
         if (last && last.state === 'finished') setTimeout(poll, 60_000);
+        else if (last && last.state === 'waiting') setTimeout(poll, 5000);
         else if (!last || last.state !== 'unavailable') setTimeout(poll, POLL_MS);
       }
 

@@ -107,7 +107,8 @@ export function viewModel(r, fetchedAt, clientNow, opts = {}) {
   const since = Math.max(0, (r.server_now || 0) - (r.updated_at || r.server_now || 0)) + Math.max(0, clientNow - fetchedAt);
   const live = r.state === 'live';
   // The runner's own elapsed time at the last update, plus the time since (only while moving).
-  const elapsed = (r.elapsed_ms || 0) + (live ? Math.min(since, 10 * 60_000) : 0);
+  // Stops counting once updates are late (stale), so a phone that lost signal never shows made-up time.
+  const elapsed = (r.elapsed_ms || 0) + (live ? Math.min(since, STALE_MS) : 0);
   const stale = live && since > STALE_MS;
   return {
     screen: 'map',
@@ -121,4 +122,45 @@ export function viewModel(r, fetchedAt, clientNow, opts = {}) {
     updated: r.updated_at ? `Last updated ${agoText(since)}` : 'Waiting for the first update',
     stale,
   };
+}
+
+// ---------- Map framing and smooth movement ----------
+
+/** Closest the map zooms in when framing (street level: a very short route keeps its streets). */
+export const MAX_FRAME_ZOOM = 17;
+/** Zoom for a single point. */
+export const POINT_ZOOM = 17;
+/** A backlog longer than this (late join, long gap) is drawn at once instead of animated. */
+export const CATCH_UP_JUMP = 40;
+
+/**
+ * How to frame the map the first time it shows a route: nothing yet ("Waiting for GPS"), one
+ * point (center on it at street level), or the whole route so far (fit with padding, zoom capped).
+ */
+export function initialFrame(points) {
+  if (!points.length) return { kind: 'none' };
+  const last = points[points.length - 1];
+  if (points.length === 1) return { kind: 'point', center: [last[2], last[3]], zoom: POINT_ZOOM };
+  let s = Infinity, w = Infinity, n = -Infinity, e = -Infinity;
+  for (const p of points) {
+    s = Math.min(s, p[2]); n = Math.max(n, p[2]);
+    w = Math.min(w, p[3]); e = Math.max(e, p[3]);
+  }
+  if (n - s < 1e-6 && e - w < 1e-6) return { kind: 'point', center: [last[2], last[3]], zoom: POINT_ZOOM };
+  return { kind: 'bounds', bounds: [[s, w], [n, e]], maxZoom: MAX_FRAME_ZOOM };
+}
+
+/**
+ * How long to spend moving to each newly received point so the queue drains by the time the next
+ * update arrives (points are drawn in order). Between 120 ms and 1.5 s per point.
+ */
+export function stepMs(queued, pollMs) {
+  if (queued <= 0) return 0;
+  return Math.max(120, Math.min(1500, Math.floor(pollMs / queued)));
+}
+
+/** A position part way (f from 0 to 1) between two route points. */
+export function lerpPoint(a, b, f) {
+  const t = Math.max(0, Math.min(1, f));
+  return [a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t];
 }
