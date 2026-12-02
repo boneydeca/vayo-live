@@ -116,6 +116,10 @@
       let fetchedAt = 0;
       // Map state.
       let map = null, tiles = null, framed = false, follow = true;
+      // True until the viewer drags or zooms the map themselves: until then a resize (rotation,
+      // the page filling in) frames the route again instead of keeping a stale view.
+      let autoView = true, programmatic = false;
+      const auto = (fn) => { programmatic = true; try { fn(); } finally { programmatic = false; } };
       let under = [], over = [], headUnder = null, headOver = null, dot = null;
 
       // ---------- Map ----------
@@ -129,12 +133,13 @@
         tiles.on('tileerror', () => { if (++failed >= 4 && loaded === 0) tilesUnavailable(); });
         probeTiles();
         // Only a drag by the viewer stops following; zooming keeps following at their zoom.
-        map.on('dragstart', () => { follow = false; $('recenter').style.display = 'block'; });
+        map.on('dragstart', () => { follow = false; autoView = false; $('recenter').style.display = 'block'; });
+        map.on('zoomstart', () => { if (!programmatic) autoView = false; });
         $('recenter').onclick = () => { follow = true; $('recenter').style.display = 'none'; const h = headLatLng(); if (h) map.panTo(h); };
         // The map box changes size as the page fills in and on rotation: re-measure.
         new ResizeObserver(() => {
           map.invalidateSize();
-          if (!framed) frame();
+          if (!framed || autoView) { framed = false; frame(); }
           else if (follow) { const h = headLatLng(); if (h && !map.getBounds().contains(h)) map.panTo(h, { animate: false }); }
         }).observe($('mapWrap'));
       }
@@ -164,11 +169,11 @@
         if (!size.x || !size.y) return; // not visible yet; the ResizeObserver tries again
         const f = initialFrame(points);
         $('gpsWait').classList.toggle('hidden', f.kind !== 'none');
-        if (f.kind === 'none') { if (!map._loaded) map.setView([39.5, -98.35], 3); return; }
-        if (f.kind === 'point') map.setView(f.center, f.zoom, { animate: false });
+        if (f.kind === 'none') { if (!map._loaded) auto(() => map.setView([39.5, -98.35], 3)); return; }
+        if (f.kind === 'point') auto(() => map.setView(f.center, f.zoom, { animate: false }));
         // Padding of 15% (at least 48 px) keeps the runner farther from the edge than the 10% that
         // makes following pan, so a framed route stays framed.
-        else map.fitBounds(f.bounds, { padding: [Math.max(48, size.x * 0.15), Math.max(48, size.y * 0.15)], maxZoom: f.maxZoom, animate: false });
+        else auto(() => map.fitBounds(f.bounds, { padding: [Math.max(48, size.x * 0.15), Math.max(48, size.y * 0.15)], maxZoom: f.maxZoom, animate: false }));
         framed = true;
       }
 
