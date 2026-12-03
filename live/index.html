@@ -119,6 +119,8 @@
       // True until the viewer drags or zooms the map themselves: until then a resize (rotation,
       // the page filling in) frames the route again instead of keeping a stale view.
       let autoView = true, programmatic = false;
+      // The run finished while this page was watching: show the whole route once (see animate).
+      let showFinish = false, sawLive = false;
       const auto = (fn) => { programmatic = true; try { fn(); } finally { programmatic = false; } };
       let under = [], over = [], headUnder = null, headOver = null, dot = null;
 
@@ -210,6 +212,15 @@
       function animate(now) {
         requestAnimationFrame(animate);
         if (!map || !framed) return;
+        if (showFinish) {
+          // Finished: every point drawn at once, the whole route fitted, no more following.
+          showFinish = false;
+          step = null;
+          while (drawn < points.length) commit(points[drawn]);
+          follow = false; autoView = true; framed = false;
+          $('recenter').style.display = 'none';
+          frame();
+        }
         if (!step) {
           const queued = points.length - drawn;
           if (queued > CATCH_UP_JUMP || drawn === 0) {
@@ -295,6 +306,8 @@
             const r = await res.json();
             fetchedAt = Date.now();
             last = r;
+            if (r.state === 'finished' && sawLive) { showFinish = true; sawLive = false; }
+            if (r.state === 'live' || r.state === 'paused') sawLive = true;
             if (r.state === 'live' || r.state === 'paused' || r.state === 'finished') {
               points = mergePoints(points, r.points);
               more = !!r.more;
